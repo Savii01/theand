@@ -598,6 +598,504 @@ function logSensitivity(results: SensitivityResult[]): void {
   }
 }
 
+// =============================================================================
+// Diagnostic Engine Layer
+// =============================================================================
+//
+// Purpose:
+//   Converts structured founder answers into ProductFactors using a hybrid
+//   scoring system: weighted base scores + rule-based overrides.
+//   The derived ProductFactors feed directly into the existing simulation engine.
+//
+// Design:
+//   1. Founder answers DiagnosticInput questions per factor
+//   2. Each factor is scored using weighted sub-questions
+//   3. Rule overrides catch unrealistic edge cases
+//   4. Scores map to FactorLevel (low | medium | high)
+//   5. Derived ProductFactors run through simulateMarket → recommendation → sensitivity
+
+// -----------------------------------------------------------------------------
+// Diagnostic Types
+// -----------------------------------------------------------------------------
+
+/** Trust diagnostic inputs — measures trust readiness, not brand age. */
+interface TrustDiagnosticInput {
+  verifiedTestimonials: number;          // Count of verified buyer testimonials
+  hasSecurePayment: boolean;             // Secure payment provider present (e.g. Paystack, Stripe)
+  hasRefundPolicy: boolean;              // Clear refund/return policy stated
+  brandMaturity: "new" | "emerging" | "established"; // Age/recognition of brand
+  firstTimeBuyerConfidence: number;      // 1–10: how confident would a cautious first buyer feel?
+}
+
+/** Price diagnostic inputs — measures buyer price resistance, not absolute price. */
+interface PriceDiagnosticInput {
+  competitorComparison: "cheaper" | "similar" | "more_expensive";
+  audiencePriceSensitivity: "low" | "medium" | "high";
+  hasFlexiblePayment: boolean;           // Installment, BNPL, or flexible payment option
+}
+
+/** Clarity diagnostic inputs — measures how easy the product is to understand. */
+interface ClarityDiagnosticInput {
+  hasClearValueProposition: boolean;     // One clear sentence explaining what it does
+  hasClearPricing: boolean;              // Price is stated clearly upfront
+  hasClearDeliveryInfo: boolean;         // Delivery time and method are stated
+  usesJargon: boolean;                   // Technical jargon that average buyer may not understand
+}
+
+/** Audience fit diagnostic inputs — measures validated market demand. */
+interface AudienceFitDiagnosticInput {
+  hasBeenTestedWithRealUsers: boolean;   // Product tested with real target users
+  hasDemandEvidence: boolean;            // Pre-orders, waitlist, past buyers, or repeat requests
+  problemUrgency: "optional" | "moderate" | "urgent"; // How urgent is the problem solved
+}
+
+/** Urgency diagnostic inputs — measures time-pressure and necessity. */
+interface UrgencyDiagnosticInput {
+  solvesUrgentPain: boolean;             // Is the problem painful enough to act on now?
+  isSeasonal: boolean;                   // Is purchase demand tied to a season or event?
+  necessity: "luxury" | "discretionary" | "necessity"; // Category of need
+}
+
+/** Full diagnostic input — all factors combined. */
+interface DiagnosticInput {
+  label: string;                         // Name or description of the product being assessed
+  trust: TrustDiagnosticInput;
+  price: PriceDiagnosticInput;
+  clarity: ClarityDiagnosticInput;
+  audienceFit: AudienceFitDiagnosticInput;
+  urgency: UrgencyDiagnosticInput;
+}
+
+/** Score breakdown for a single diagnostic factor. */
+interface DiagnosticScoreBreakdown {
+  rawScore: number;                      // Sum of weighted sub-scores before normalization
+  maxPossibleScore: number;              // Maximum score achievable for this factor
+  normalizedScore: number;               // rawScore / maxPossibleScore → [0, 1]
+  derivedLevel: FactorLevel;             // Mapped to low | medium | high
+  overridesApplied: string[];            // List of override rules that fired
+}
+
+/** Full diagnostic result — one breakdown per factor. */
+interface DiagnosticResult {
+  label: string;
+  trust: DiagnosticScoreBreakdown;
+  price: DiagnosticScoreBreakdown;
+  clarity: DiagnosticScoreBreakdown;
+  audienceFit: DiagnosticScoreBreakdown;
+  urgency: DiagnosticScoreBreakdown;
+  derivedProductFactors: ProductFactors;
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostic Scoring Constants
+// -----------------------------------------------------------------------------
+
+/**
+ * Trust scoring weights.
+ * Total max = 100 points before normalization.
+ *
+ * Testimonials (30): social proof is the primary trust signal in Nigeria
+ * Secure payment (20): Paystack/Stripe presence reduces perceived scam risk
+ * Refund policy (15): reduces buyer risk — critical for first-time buyers
+ * Brand maturity (15): new=0, emerging=8, established=15
+ * First-buyer confidence 1-10 scaled to 20pts: captures holistic gut-check
+ */
+const TRUST_WEIGHTS = {
+  testimonials: {
+    none: 0,       // 0 testimonials
+    few: 12,       // 1–3 testimonials
+    some: 22,      // 4–9 testimonials
+    many: 30,      // 10+ testimonials
+  },
+  securePayment: 20,
+  refundPolicy: 15,
+  brandMaturity: { new: 0, emerging: 8, established: 15 },
+  confidenceScale: 2,   // points per confidence point (1-10) × 2 = max 20
+  MAX: 100,
+} as const;
+
+/**
+ * Price scoring weights.
+ * Lower score = lower buyer resistance = higher perceived affordability.
+ * We INVERT this at derivation: high affordability → "low" priceLevel.
+ *
+ * Competitor comparison (50): direct price positioning signal
+ * Sensitivity (30): audience sensitivity modulates resistance
+ * Flexible payment (20): reduces upfront resistance
+ */
+const PRICE_WEIGHTS = {
+  comparison: { cheaper: 50, similar: 25, more_expensive: 0 },
+  sensitivity: { low: 30, medium: 15, high: 0 },
+  flexiblePayment: 20,
+  MAX: 100,
+} as const;
+
+/**
+ * Clarity scoring weights. Max = 100.
+ *
+ * Value proposition (40): most important — if unclear, nothing else matters
+ * Clear pricing (25): price clarity reduces hesitation
+ * Delivery info (20): reduces uncertainty for Nigerian buyers (delivery issues common)
+ * No jargon (15): jargon use SUBTRACTS points
+ */
+const CLARITY_WEIGHTS = {
+  valueProposition: 40,
+  clearPricing: 25,
+  deliveryInfo: 20,
+  noJargonBonus: 15,   // added if NOT using jargon
+  MAX: 100,
+} as const;
+
+/**
+ * Audience fit scoring weights. Max = 100.
+ *
+ * Real user testing (35): strongest signal of product-market fit
+ * Demand evidence (40): pre-orders, waitlist, repeat requests
+ * Problem urgency (25): optional=0, moderate=12, urgent=25
+ */
+const AUDIENCE_WEIGHTS = {
+  realUserTesting: 35,
+  demandEvidence: 40,
+  problemUrgency: { optional: 0, moderate: 12, urgent: 25 },
+  MAX: 100,
+} as const;
+
+/**
+ * Urgency scoring weights. Max = 100.
+ *
+ * Solves urgent pain (45): primary urgency signal
+ * Seasonal (20): seasonal products have time-limited demand windows
+ * Necessity (35): luxury=0, discretionary=15, necessity=35
+ *
+ * Note: urgency is intentionally weighted lower in the probability engine (0.10).
+ * Scoring here reflects urgency quality, not its final probability weight.
+ */
+const URGENCY_WEIGHTS = {
+  urgentPain: 45,
+  seasonal: 20,
+  necessity: { luxury: 0, discretionary: 15, necessity: 35 },
+  MAX: 100,
+} as const;
+
+// -----------------------------------------------------------------------------
+// Diagnostic Level Derivation
+// -----------------------------------------------------------------------------
+
+/**
+ * Maps a normalized score [0, 1] to a FactorLevel.
+ *
+ * Thresholds:
+ *   < 0.35 → low
+ *   0.35–0.65 → medium
+ *   > 0.65 → high
+ *
+ * These are intentionally conservative — a product must clearly demonstrate
+ * strength to earn "high" rather than defaulting to it.
+ */
+function scoreToFactorLevel(normalizedScore: number): FactorLevel {
+  if (normalizedScore < 0.35) return "low";
+  if (normalizedScore > 0.65) return "high";
+  return "medium";
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostic Scoring Functions
+// -----------------------------------------------------------------------------
+
+/**
+ * Scores trust from diagnostic inputs using weighted sub-scoring + override rules.
+ *
+ * Override rule:
+ *   If testimonials = 0 AND no refund policy AND no secure payment
+ *   → Force trust to LOW regardless of confidence score.
+ *   Reasoning: a cautious buyer encountering zero social proof, no refund
+ *   guarantee, and no trusted payment has almost no reason to trust.
+ */
+function scoreTrust(input: TrustDiagnosticInput): DiagnosticScoreBreakdown {
+  const overrides: string[] = [];
+
+  // Score testimonials tier
+  let testimonialScore: number;
+  if (input.verifiedTestimonials === 0) {
+    testimonialScore = TRUST_WEIGHTS.testimonials.none;
+  } else if (input.verifiedTestimonials <= 3) {
+    testimonialScore = TRUST_WEIGHTS.testimonials.few;
+  } else if (input.verifiedTestimonials <= 9) {
+    testimonialScore = TRUST_WEIGHTS.testimonials.some;
+  } else {
+    testimonialScore = TRUST_WEIGHTS.testimonials.many;
+  }
+
+  const paymentScore = input.hasSecurePayment ? TRUST_WEIGHTS.securePayment : 0;
+  const refundScore = input.hasRefundPolicy ? TRUST_WEIGHTS.refundPolicy : 0;
+  const maturityScore = TRUST_WEIGHTS.brandMaturity[input.brandMaturity];
+
+  // Clamp confidence to 1-10 range defensively
+  const confidence = Math.max(1, Math.min(10, input.firstTimeBuyerConfidence));
+  const confidenceScore = confidence * TRUST_WEIGHTS.confidenceScale;
+
+  const rawScore = testimonialScore + paymentScore + refundScore + maturityScore + confidenceScore;
+  const normalizedScore = rawScore / TRUST_WEIGHTS.MAX;
+  let derivedLevel = scoreToFactorLevel(normalizedScore);
+
+  // Override: zero proof of any kind → forced LOW
+  if (
+    input.verifiedTestimonials === 0 &&
+    !input.hasRefundPolicy &&
+    !input.hasSecurePayment
+  ) {
+    derivedLevel = "low";
+    overrides.push("FORCED LOW: No testimonials + no refund policy + no secure payment");
+  }
+
+  return { rawScore, maxPossibleScore: TRUST_WEIGHTS.MAX, normalizedScore, derivedLevel, overridesApplied: overrides };
+}
+
+/**
+ * Scores price resistance from diagnostic inputs.
+ *
+ * Note: HIGHER score = MORE affordable (lower resistance).
+ * This maps to priceLevel: high score → "low" priceLevel (affordable).
+ *
+ * Override rule:
+ *   If more expensive AND high audience price sensitivity
+ *   → Downgrade derived level by one step.
+ *   Reasoning: premium pricing into a price-sensitive market is a compounded risk.
+ */
+function scorePrice(input: PriceDiagnosticInput): DiagnosticScoreBreakdown {
+  const overrides: string[] = [];
+
+  const comparisonScore = PRICE_WEIGHTS.comparison[input.competitorComparison];
+  const sensitivityScore = PRICE_WEIGHTS.sensitivity[input.audiencePriceSensitivity];
+  const flexScore = input.hasFlexiblePayment ? PRICE_WEIGHTS.flexiblePayment : 0;
+
+  const rawScore = comparisonScore + sensitivityScore + flexScore;
+  const normalizedScore = rawScore / PRICE_WEIGHTS.MAX;
+
+  // Higher normalized = more affordable = lower price resistance
+  // Map: high score → low priceLevel (product feels cheap/accessible)
+  //      low score  → high priceLevel (product feels expensive/resistant)
+  let derivedLevel: FactorLevel;
+  if (normalizedScore > 0.65) {
+    derivedLevel = "low";       // Affordable — low price resistance
+  } else if (normalizedScore >= 0.35) {
+    derivedLevel = "medium";
+  } else {
+    derivedLevel = "high";      // Expensive — high price resistance
+  }
+
+  // Override: more expensive + highly sensitive audience → downgrade one level
+  if (
+    input.competitorComparison === "more_expensive" &&
+    input.audiencePriceSensitivity === "high"
+  ) {
+    if (derivedLevel === "medium") derivedLevel = "high";
+    // If already "high", stays high
+    overrides.push("DOWNGRADED: More expensive product facing high price-sensitivity audience");
+  }
+
+  return { rawScore, maxPossibleScore: PRICE_WEIGHTS.MAX, normalizedScore, derivedLevel, overridesApplied: overrides };
+}
+
+/**
+ * Scores clarity from diagnostic inputs.
+ *
+ * Override rule:
+ *   If no clear value proposition AND pricing is unclear
+ *   → Force clarity to LOW.
+ *   Reasoning: without a clear "what it is" and "what it costs",
+ *   a buyer cannot make an informed decision.
+ */
+function scoreClarity(input: ClarityDiagnosticInput): DiagnosticScoreBreakdown {
+  const overrides: string[] = [];
+
+  const vpScore = input.hasClearValueProposition ? CLARITY_WEIGHTS.valueProposition : 0;
+  const pricingScore = input.hasClearPricing ? CLARITY_WEIGHTS.clearPricing : 0;
+  const deliveryScore = input.hasClearDeliveryInfo ? CLARITY_WEIGHTS.deliveryInfo : 0;
+  // Jargon SUBTRACTS from clarity — not using jargon earns the bonus
+  const jargonScore = input.usesJargon ? 0 : CLARITY_WEIGHTS.noJargonBonus;
+
+  const rawScore = vpScore + pricingScore + deliveryScore + jargonScore;
+  const normalizedScore = rawScore / CLARITY_WEIGHTS.MAX;
+  let derivedLevel = scoreToFactorLevel(normalizedScore);
+
+  // Override: no value prop + no pricing clarity = forced LOW
+  if (!input.hasClearValueProposition && !input.hasClearPricing) {
+    derivedLevel = "low";
+    overrides.push("FORCED LOW: No clear value proposition and pricing is unclear");
+  }
+
+  return { rawScore, maxPossibleScore: CLARITY_WEIGHTS.MAX, normalizedScore, derivedLevel, overridesApplied: overrides };
+}
+
+/**
+ * Scores audience fit from diagnostic inputs.
+ *
+ * Override rule:
+ *   If no real user testing AND no demand evidence
+ *   → Cap audience fit at MEDIUM maximum.
+ *   Reasoning: without any validation signal, we cannot justify claiming
+ *   high audience fit — it's an assumption, not evidence.
+ */
+function scoreAudienceFit(input: AudienceFitDiagnosticInput): DiagnosticScoreBreakdown {
+  const overrides: string[] = [];
+
+  const testingScore = input.hasBeenTestedWithRealUsers ? AUDIENCE_WEIGHTS.realUserTesting : 0;
+  const demandScore = input.hasDemandEvidence ? AUDIENCE_WEIGHTS.demandEvidence : 0;
+  const urgencyScore = AUDIENCE_WEIGHTS.problemUrgency[input.problemUrgency];
+
+  const rawScore = testingScore + demandScore + urgencyScore;
+  const normalizedScore = rawScore / AUDIENCE_WEIGHTS.MAX;
+  let derivedLevel = scoreToFactorLevel(normalizedScore);
+
+  // Override: no validation of any kind → cap at medium
+  if (!input.hasBeenTestedWithRealUsers && !input.hasDemandEvidence) {
+    if (derivedLevel === "high") {
+      derivedLevel = "medium";
+      overrides.push("CAPPED AT MEDIUM: No user testing and no demand evidence");
+    }
+  }
+
+  return { rawScore, maxPossibleScore: AUDIENCE_WEIGHTS.MAX, normalizedScore, derivedLevel, overridesApplied: overrides };
+}
+
+/**
+ * Scores urgency from diagnostic inputs.
+ * No override rules — urgency is a softer signal and is already weighted
+ * lowest in the probability engine (0.10).
+ */
+function scoreUrgency(input: UrgencyDiagnosticInput): DiagnosticScoreBreakdown {
+  const painScore = input.solvesUrgentPain ? URGENCY_WEIGHTS.urgentPain : 0;
+  const seasonalScore = input.isSeasonal ? URGENCY_WEIGHTS.seasonal : 0;
+  const necessityScore = URGENCY_WEIGHTS.necessity[input.necessity];
+
+  const rawScore = painScore + seasonalScore + necessityScore;
+  const normalizedScore = rawScore / URGENCY_WEIGHTS.MAX;
+  const derivedLevel = scoreToFactorLevel(normalizedScore);
+
+  return {
+    rawScore,
+    maxPossibleScore: URGENCY_WEIGHTS.MAX,
+    normalizedScore,
+    derivedLevel,
+    overridesApplied: [],
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostic Pipeline
+// -----------------------------------------------------------------------------
+
+/**
+ * Runs the full diagnostic pipeline on a DiagnosticInput.
+ * Returns a DiagnosticResult with per-factor breakdowns and derived ProductFactors.
+ */
+function runDiagnostic(input: DiagnosticInput): DiagnosticResult {
+  const trust = scoreTrust(input.trust);
+  const price = scorePrice(input.price);
+  const clarity = scoreClarity(input.clarity);
+  const audienceFit = scoreAudienceFit(input.audienceFit);
+  const urgency = scoreUrgency(input.urgency);
+
+  const derivedProductFactors: ProductFactors = {
+    priceLevel: price.derivedLevel,
+    trustLevel: trust.derivedLevel,
+    clarityLevel: clarity.derivedLevel,
+    audienceFit: audienceFit.derivedLevel,
+    urgency: urgency.derivedLevel,
+  };
+
+  return {
+    label: input.label,
+    trust,
+    price,
+    clarity,
+    audienceFit,
+    urgency,
+    derivedProductFactors,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostic Output Formatting
+// -----------------------------------------------------------------------------
+
+function logFactorBreakdown(name: string, b: DiagnosticScoreBreakdown): void {
+  const pct = ((b.normalizedScore) * 100).toFixed(1);
+  console.log(`  ${name}:`);
+  console.log(`    Raw Score:        ${b.rawScore} / ${b.maxPossibleScore}  (${pct}%)`);
+  console.log(`    Derived Level:    ${b.derivedLevel.toUpperCase()}`);
+  if (b.overridesApplied.length > 0) {
+    for (const o of b.overridesApplied) {
+      console.log(`    ⚠ Override:       ${o}`);
+    }
+  } else {
+    console.log(`    Overrides:        none`);
+  }
+}
+
+/**
+ * Runs and prints the full diagnostic-driven scenario:
+ * Diagnostic → ProductFactors → Simulation → Recommendation → Sensitivity
+ */
+function runDiagnosticScenario(input: DiagnosticInput): void {
+  const diag = runDiagnostic(input);
+
+  console.log(`\n${"═".repeat(64)}`);
+  console.log(`  DIAGNOSTIC: ${diag.label}`);
+  console.log(`${"═".repeat(64)}`);
+
+  console.log(`\n  ── Raw Diagnostic Inputs ──`);
+  console.log(`  Trust:`);
+  console.log(`    Testimonials:        ${input.trust.verifiedTestimonials}`);
+  console.log(`    Secure Payment:      ${input.trust.hasSecurePayment ? "Yes" : "No"}`);
+  console.log(`    Refund Policy:       ${input.trust.hasRefundPolicy ? "Yes" : "No"}`);
+  console.log(`    Brand Maturity:      ${input.trust.brandMaturity}`);
+  console.log(`    Buyer Confidence:    ${input.trust.firstTimeBuyerConfidence}/10`);
+  console.log(`  Price:`);
+  console.log(`    vs Competitors:      ${input.price.competitorComparison.replace("_", " ")}`);
+  console.log(`    Audience Sensitivity: ${input.price.audiencePriceSensitivity}`);
+  console.log(`    Flexible Payment:    ${input.price.hasFlexiblePayment ? "Yes" : "No"}`);
+  console.log(`  Clarity:`);
+  console.log(`    Clear Value Prop:    ${input.clarity.hasClearValueProposition ? "Yes" : "No"}`);
+  console.log(`    Clear Pricing:       ${input.clarity.hasClearPricing ? "Yes" : "No"}`);
+  console.log(`    Clear Delivery:      ${input.clarity.hasClearDeliveryInfo ? "Yes" : "No"}`);
+  console.log(`    Uses Jargon:         ${input.clarity.usesJargon ? "Yes" : "No"}`);
+  console.log(`  Audience Fit:`);
+  console.log(`    Tested w/ Users:     ${input.audienceFit.hasBeenTestedWithRealUsers ? "Yes" : "No"}`);
+  console.log(`    Demand Evidence:     ${input.audienceFit.hasDemandEvidence ? "Yes" : "No"}`);
+  console.log(`    Problem Urgency:     ${input.audienceFit.problemUrgency}`);
+  console.log(`  Urgency:`);
+  console.log(`    Urgent Pain:         ${input.urgency.solvesUrgentPain ? "Yes" : "No"}`);
+  console.log(`    Seasonal:            ${input.urgency.isSeasonal ? "Yes" : "No"}`);
+  console.log(`    Necessity Type:      ${input.urgency.necessity}`);
+
+  console.log(`\n  ── Factor Score Breakdown ──`);
+  logFactorBreakdown("Trust", diag.trust);
+  logFactorBreakdown("Price", diag.price);
+  logFactorBreakdown("Clarity", diag.clarity);
+  logFactorBreakdown("Audience Fit", diag.audienceFit);
+  logFactorBreakdown("Urgency", diag.urgency);
+
+  console.log(`\n  ── Derived Product Factors ──`);
+  const pf = diag.derivedProductFactors;
+  console.log(`    Price Level:    ${pf.priceLevel}`);
+  console.log(`    Trust Level:    ${pf.trustLevel}`);
+  console.log(`    Clarity Level:  ${pf.clarityLevel}`);
+  console.log(`    Audience Fit:   ${pf.audienceFit}`);
+  console.log(`    Urgency:        ${pf.urgency}`);
+
+  // Feed derived factors into existing simulation pipeline
+  const sim = simulateMarket(pf, 1000);
+  logSimulationResult(diag.label, pf, sim);
+
+  const rec = generateStrategicRecommendation(sim);
+  logRecommendation(rec);
+
+  const sensitivity = analyzeSensitivity(pf, sim.conversionRate, 1000);
+  logSensitivity(sensitivity);
+}
+
 // -----------------------------------------------------------------------------
 // Full Scenario Runner
 // -----------------------------------------------------------------------------
@@ -659,8 +1157,55 @@ runScenario("Scenario 3: Medium Price, High Audience Fit", {
   urgency: "medium",
 });
 
+// Scenario 4 — Diagnostic-Driven
+// A new Nigerian skincare brand. Honest founder answers feed the diagnostic.
+// Expected: Some weaknesses surface (trust is new, limited testing), moderate outcome.
+console.log("\n╔════════════════════════════════════════════════════════════════╗");
+console.log("║     Theand — Diagnostic Engine Layer — Test Suite            ║");
+console.log("║     Founder Answers → ProductFactors → Simulation            ║");
+console.log("╚════════════════════════════════════════════════════════════════╝");
+
+const diagnosticExample: DiagnosticInput = {
+  label: "Scenario 4: Nigerian Skincare Brand (Diagnostic-Driven)",
+
+  trust: {
+    verifiedTestimonials: 5,       // A few early customers gave reviews
+    hasSecurePayment: true,        // Using Paystack
+    hasRefundPolicy: true,         // 7-day return policy stated
+    brandMaturity: "new",          // Brand is less than 1 year old
+    firstTimeBuyerConfidence: 6,   // Founder estimates cautious buyers feel 6/10 confident
+  },
+
+  price: {
+    competitorComparison: "similar",           // Priced comparably to competitors
+    audiencePriceSensitivity: "high",          // Target market is price-conscious
+    hasFlexiblePayment: false,                 // No installment option yet
+  },
+
+  clarity: {
+    hasClearValueProposition: true,    // "Clears dark spots in 4 weeks or your money back"
+    hasClearPricing: true,             // Price shown on product page
+    hasClearDeliveryInfo: false,       // Delivery times not stated clearly
+    usesJargon: false,                 // Plain language used
+  },
+
+  audienceFit: {
+    hasBeenTestedWithRealUsers: false,  // No formal user testing done
+    hasDemandEvidence: true,            // 30+ people have asked for the product via DMs
+    problemUrgency: "moderate",         // Dark spots are bothersome but not medically urgent
+  },
+
+  urgency: {
+    solvesUrgentPain: false,            // Desired result, not emergency
+    isSeasonal: false,                  // Year-round product
+    necessity: "discretionary",         // Skincare is a want, not a survival need
+  },
+};
+
+runDiagnosticScenario(diagnosticExample);
+
 console.log(`\n${"─".repeat(64)}`);
 console.log("  Engine: Theand Decision Engine v0 (Revised)");
-console.log("  Model:  Product Traits × Buyer Perception");
+console.log("  Layers: Probability Engine + Diagnostic Engine");
 console.log("  Status: All scenarios complete");
 console.log(`${"─".repeat(64)}\n`);
